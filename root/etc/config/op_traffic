@@ -1,0 +1,31 @@
+config op_traffic 'main'
+	option enabled '1'
+# 角色：master = 本地采集 + 聚合 agent；agent = 仅本地采集
+	option role 'master'
+# 节点名称，用于聚合页面的来源/节点标识
+	option node_name ''
+# 采集间隔（秒），范围 2-300
+	option interval '5'
+# 持久化写入间隔（秒），减少闪存写入
+	option flush_interval '30'
+# 每日明细保留天数
+	option retention_days '90'
+# 监控的 LAN 接口；留空则自动读取 network.lan.device
+	option lan_device ''
+# forward = 传统 forward 链；openclash = LAN 进出双向计数，兼容 OpenClash 透明代理
+	option accounting_mode 'forward'
+# 统计日界时区偏移（秒），默认 UTC+8；各节点应保持一致
+	option stats_utc_offset '28800'
+
+# 仅 agent 角色使用：HTTP Agent 接口令牌与允许访问的来源 IP
+	option agent_token ''
+	option agent_allow_ip ''
+
+# 仅 master 角色使用：可配置多个 agent 节点
+# config agent 'agent1'
+# 	option name 'pve-2-op-2'
+# 	option enabled '1'
+# 	option url 'http://192.168.50.3/cgi-bin/op-traffic-agent'
+# 	option token '替换为与 agent 相同的随机令牌'
+# 	option sync_interval '10'
+# 	option timeout '3'

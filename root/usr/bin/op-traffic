@@ -1,0 +1,1333 @@
+#!/usr/bin/ucode
+// op-traffic - per-device traffic monitor for OpenWrt
+// Backend: nftables per-IP counters + persistent daily usage buckets.
+'use strict';
+
+let fs = require('fs');
+let uci = require('uci');
+
+const BASE = '/etc/op-traffic-monitor';
+const RUN = '/tmp/op-traffic-monitor';
+const TABLE = 'op_traffic';
+const ONLINE_GRACE = 180;
+
+let cfg = { enabled: true, role: 'master', node_name: '', interval: 5, flush_interval: 30, retention_days: 90, lan_device: '', accounting_mode: 'forward', stats_utc_offset: 28800, agent_token: '', agent_allow_ip: '', agents: [] };
+let g_state = null;
+let g_stats_offset = 28800;
+let g_lan = 'br-lan';
+let g_cidr4 = '';
+let g_prefixes6 = [];
+
+function now_s() { return time(); }
+
+function date_str(ts) {
+	let t = gmtime(ts + g_stats_offset);
+	return sprintf('%04d-%02d-%02d', t.year, t.mon, t.mday);
+}
+
+function to_int(v, def) {
+	if (v == null) return def;
+	let s = trim('' + v);
+	if (!match(s, /^[0-9]+$/)) return def;
+	return int(s);
+}
+
+function to_signed_int(v, def) {
+	if (v == null) return def;
+	let s = trim('' + v);
+	if (!match(s, /^-?[0-9]+$/)) return def;
+	return int(s);
+}
+
+function url_host(u) {
+	let s = replace(u, /^[a-z]+:\/\//, '');
+	let slash = index(s, '/');
+	let hp = (slash >= 0) ? substr(s, 0, slash) : s;
+	if (match(hp, /^\[/)) {
+		let e = index(hp, ']');
+		return (e > 0) ? substr(hp, 1, e - 1) : hp;
+	}
+	let colon = index(hp, ':');
+	if (colon >= 0) hp = substr(hp, 0, colon);
+	return hp;
+}
+
+function read_text(path) {
+	try {
+		let d = fs.readfile(path);
+		return (d == null) ? '' : d;
+	} catch (e) {
+		return '';
+	}
+}
+
+function write_atomic(path, data) {
+	let tmp = path + '.tmp';
+	fs.writefile(tmp, data);
+	fs.rename(tmp, path);
+}
+
+function ensure_dirs() {
+	try { fs.mkdir(BASE); } catch (e) {}
+	try { fs.mkdir(RUN); } catch (e) {}
+}
+
+function load_config() {
+	let c = { enabled: true, role: 'master', node_name: '', interval: 5, flush_interval: 30, retention_days: 90, lan_device: '', accounting_mode: 'forward', stats_utc_offset: 28800, agent_token: '', agent_allow_ip: '', agents: [] };
+	try {
+		let cur = uci.cursor();
+		let v = cur.get('op_traffic', 'main', 'enabled');
+		if (v != null) {
+			let s = '' + v;
+			c.enabled = !(s == '0' || s == 'false' || s == 'off' || s == 'no');
+		}
+		v = cur.get('op_traffic', 'main', 'role');
+		if (v != null && trim('' + v) == 'agent') c.role = 'agent';
+		v = cur.get('op_traffic', 'main', 'node_name');
+		if (v != null) c.node_name = trim('' + v);
+		v = cur.get('op_traffic', 'main', 'interval');
+		if (v != null) c.interval = to_int(v, 5);
+		v = cur.get('op_traffic', 'main', 'flush_interval');
+		if (v != null) c.flush_interval = to_int(v, 30);
+		v = cur.get('op_traffic', 'main', 'retention_days');
+		if (v != null) c.retention_days = to_int(v, 90);
+		v = cur.get('op_traffic', 'main', 'lan_device');
+		if (v != null) c.lan_device = trim('' + v);
+		v = cur.get('op_traffic', 'main', 'accounting_mode');
+		if (v != null) c.accounting_mode = (trim('' + v) == 'openclash') ? 'openclash' : 'forward';
+		v = cur.get('op_traffic', 'main', 'stats_utc_offset');
+		if (v != null) c.stats_utc_offset = to_signed_int(v, 28800);
+		v = cur.get('op_traffic', 'main', 'agent_token');
+		if (v != null) {
+			let tk = trim('' + v);
+			if (match(tk, /^[A-Za-z0-9_-]+$/)) c.agent_token = tk;
+		}
+		v = cur.get('op_traffic', 'main', 'agent_allow_ip');
+		if (v != null) c.agent_allow_ip = trim('' + v);
+		try {
+			cur.foreach('op_traffic', 'agent', function(sec) {
+				if (!sec || type(sec) != 'object') return;
+				let en = sec.enabled;
+				if (en == '0' || en == 'false' || en == 'off' || en == 'no') return;
+				let url = sec.url;
+				if (url == null) return;
+				url = trim('' + url);
+				// Keep URL and token shell-safe for /bin/uclient-fetch.
+				if (!match(url, /^https?:\/\/[A-Za-z0-9._~:\/-]+$/)) return;
+				if (index(url, "'") >= 0) return;
+				let token = (sec.token == null) ? '' : trim('' + sec.token);
+				if (token != '' && !match(token, /^[A-Za-z0-9_-]+$/)) return;
+				let secname = (sec['.name'] != null) ? ('' + sec['.name']) : 'agent';
+				let name = (sec.name == null || trim('' + sec.name) == '') ? secname : trim('' + sec.name);
+				let si = to_int(sec.sync_interval, 10);
+				if (si < 2) si = 2;
+				if (si > 300) si = 300;
+				let to = to_int(sec.timeout, 3);
+				if (to < 1) to = 1;
+				if (to > 10) to = 10;
+				push(c.agents, { section: secname, name: name, url: url, token: token, sync_interval: si, timeout: to });
+			});
+		} catch (e) {}
+	} catch (e) {}
+	if (c.interval < 2) c.interval = 2;
+	if (c.interval > 300) c.interval = 300;
+	if (c.flush_interval < 5) c.flush_interval = 5;
+	if (c.retention_days < 1) c.retention_days = 1;
+	if (c.retention_days > 3660) c.retention_days = 3660;
+	if (c.stats_utc_offset < -43200) c.stats_utc_offset = -43200;
+	if (c.stats_utc_offset > 50400) c.stats_utc_offset = 50400;
+	g_stats_offset = c.stats_utc_offset;
+	return c;
+}
+
+function get_lan_device(c) {
+	let dev = c.lan_device;
+	if (!dev) {
+		try {
+			let cur = uci.cursor();
+			let v = cur.get('network', 'lan', 'device');
+			if (v != null) dev = trim('' + v);
+		} catch (e) {}
+	}
+	if (!dev) dev = 'br-lan';
+	if (!match(dev, /^[A-Za-z0-9_.:@-]+$/)) dev = 'br-lan';
+	return dev;
+}
+
+
+// ---------------------------------------------------------------- persistent storage
+
+function load_devices() {
+	let map = {};
+	let txt = read_text(BASE + '/devices.tsv');
+	let lines = split(txt, '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let ln = trim(lines[i]);
+		if (!ln) continue;
+		let f = split(ln, '\t');
+		if (length(f) < 8) continue;
+		let d = {
+			key: f[0], mac: f[1], ip: f[2], hostname: f[3],
+			first_seen: int(f[4]) || 0,
+			last_seen: int(f[5]) || 0,
+			last_active: int(f[6]) || 0,
+			online: (int(f[7]) || 0) ? true : false
+		};
+		if (!d.key) continue;
+		map[d.key] = d;
+	}
+	return map;
+}
+
+function load_usage() {
+	let usage = {};
+	let txt = read_text(BASE + '/usage.tsv');
+	let lines = split(txt, '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let ln = trim(lines[i]);
+		if (!ln) continue;
+		let f = split(ln, '\t');
+		if (length(f) < 4) continue;
+		let key = f[0], d = f[1];
+		let rx = int(f[2]) || 0, tx = int(f[3]) || 0;
+		if (!key || !d) continue;
+		if (!(key in usage)) usage[key] = {};
+		if (!(d in usage[key])) usage[key][d] = [0, 0];
+		usage[key][d][0] += rx;
+		usage[key][d][1] += tx;
+	}
+	return usage;
+}
+
+function load_totals() {
+	let totals = {};
+	let txt = read_text(BASE + '/totals.tsv');
+	let lines = split(txt, '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let ln = trim(lines[i]);
+		if (!ln) continue;
+		let f = split(ln, '\t');
+		if (length(f) < 3) continue;
+		let key = f[0];
+		if (!key) continue;
+		let rx = int(f[1]) || 0, tx = int(f[2]) || 0;
+		if (!(key in totals)) totals[key] = [0, 0];
+		totals[key][0] += rx;
+		totals[key][1] += tx;
+	}
+	return totals;
+}
+
+function save_persistent(state) {
+	let ns = now_s();
+	// prune old daily rows
+	let cutoff = '';
+	if (cfg.retention_days > 0)
+		cutoff = date_str(ns - cfg.retention_days * 86400);
+
+	let out = [];
+	let dkeys = sort(keys(state.devices));
+	for (let i = 0; i < length(dkeys); i++) {
+		let d = state.devices[dkeys[i]];
+		push(out, join('\t', [
+			d.key, d.mac || '', d.ip || '', d.hostname || '',
+			'' + (d.first_seen || 0), '' + (d.last_seen || 0),
+			'' + (d.last_active || 0), d.online ? '1' : '0'
+		]));
+	}
+	write_atomic(BASE + '/devices.tsv', length(out) ? join('\n', out) + '\n' : '');
+
+	out = [];
+	let ukeys = sort(keys(state.usage));
+	for (let i = 0; i < length(ukeys); i++) {
+		let key = ukeys[i];
+		let ud = state.usage[key] || {};
+		let dates = sort(keys(ud));
+		for (let j = 0; j < length(dates); j++) {
+			let d = dates[j];
+			let r = ud[d];
+			if (!r) continue;
+			if (cutoff && d < cutoff) { delete ud[d]; continue; }
+			if (!r[0] && !r[1]) continue;
+			push(out, key + '\t' + d + '\t' + r[0] + '\t' + r[1]);
+		}
+	}
+	write_atomic(BASE + '/usage.tsv', length(out) ? join('\n', out) + '\n' : '');
+
+	out = [];
+	let tkeys = sort(keys(state.totals));
+	for (let i = 0; i < length(tkeys); i++) {
+		let key = tkeys[i];
+		let t = state.totals[key];
+		if (!t) continue;
+		push(out, key + '\t' + (t[0] || 0) + '\t' + (t[1] || 0));
+	}
+	write_atomic(BASE + '/totals.tsv', length(out) ? join('\n', out) + '\n' : '');
+
+	write_atomic(BASE + '/meta.json', sprintf('%J\n', {
+		last_flush: ns,
+		devices: length(keys(state.devices)),
+		retention_days: cfg.retention_days
+	}));
+}
+
+function load_counters() {
+	let map = {};
+	let txt = read_text(RUN + '/counters.json');
+	if (!txt) return map;
+	try {
+		let j = json(txt);
+		if (type(j) != 'object') return map;
+		for (let ip, r in j) {
+			if (!ip_valid(ip) || type(r) != 'object' || r == null) continue;
+			map[ip] = {
+				mac: (r.mac != null) ? '' + r.mac : '',
+				up: int(r.up) || 0,
+				down: int(r.down) || 0,
+				ts: int(r.ts) || time()
+			};
+		}
+	} catch (e) {}
+	return map;
+}
+
+function save_counters(state) {
+	try { write_atomic(RUN + '/counters.json', sprintf('%J\n', state.counters)); } catch (e) {}
+}
+
+// ---------------------------------------------------------------- helpers
+
+function ip_valid(ip) {
+	if (type(ip) != 'string' || !match(ip, /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/)) return false;
+	let p = split(ip, '.');
+	for (let i = 0; i < 4; i++) {
+		let n = int(p[i]);
+		if (n < 0 || n > 255) return false;
+	}
+	return true;
+}
+
+function mac_valid(mac) {
+	return (type(mac) == 'string' && match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/));
+}
+
+function is_v6(addr) {
+	return (type(addr) == 'string' && index(addr, ':') >= 0);
+}
+
+function ip6_valid(addr) {
+	if (type(addr) != 'string') return false;
+	if (!match(addr, /^[0-9a-f:]+$/)) return false;
+	if (!match(addr, /:/)) return false;
+	if (match(addr, /^fe80:/) || match(addr, /^ff/)) return false;
+	return true;
+}
+
+function addr_valid(addr) {
+	return is_v6(addr) ? ip6_valid(addr) : ip_valid(addr);
+}
+
+function run_cmd(cmd) {
+	try {
+		let p = fs.popen(cmd, 'r');
+		let out = p.read('all');
+		let rc = p.close();
+		return { code: rc, stdout: (out == null) ? '' : out };
+	} catch (e) {
+		return { code: -1, stdout: '' };
+	}
+}
+
+function run_sys(cmd) {
+	try { return system(cmd); } catch (e) { return -1; }
+}
+
+function route_has_via(f) {
+	for (let j = 0; j < length(f); j++)
+		if (f[j] == 'via') return true;
+	return false;
+}
+
+function get_lan_networks(lan_dev) {
+	let res = { cidr4: '', prefixes6: [] };
+	let r = run_cmd('ip -4 route show dev ' + lan_dev);
+	let lines = split(r.stdout || '', '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let f = split(trim(lines[i]), /[ \t]+/);
+		if (route_has_via(f)) continue;
+		if (length(f) > 0 && match(f[0], /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/)) {
+			res.cidr4 = f[0];
+			break;
+		}
+	}
+	r = run_cmd('ip -6 route show dev ' + lan_dev);
+	lines = split(r.stdout || '', '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let f = split(trim(lines[i]), /[ \t]+/);
+		if (length(f) == 0 || route_has_via(f)) continue;
+		let pfx = f[0];
+		if (!match(pfx, /^[0-9a-f:]+\/[0-9]+$/)) continue;
+		if (match(pfx, /^fe80:/) || match(pfx, /^ff/)) continue;
+		let dup = false;
+		for (let j = 0; j < length(res.prefixes6); j++)
+			if (res.prefixes6[j] == pfx) dup = true;
+		if (!dup) push(res.prefixes6, pfx);
+	}
+	return res;
+}
+
+// ---------------------------------------------------------------- observations
+
+function is_arp_active(state) {
+	return (state == 'REACHABLE' || state == 'DELAY' || state == 'PROBE' || state == 'PERMANENT');
+}
+
+function collect_observations(lan_dev, now) {
+	let obs = {};
+
+	// DHCP leases: <expiry> <mac> <ip> <hostname> <clientid>
+	let txt = read_text('/tmp/dhcp.leases');
+	let lines = split(txt, '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let ln = trim(lines[i]);
+		if (!ln) continue;
+		let f = split(ln, /[ \t]+/);
+		if (length(f) < 4) continue;
+		let expiry = int(f[0]) || 0;
+		if (expiry != 0 && expiry <= now) continue;
+		let mac = lc(f[1]);
+		let ip = f[2];
+		let host = f[3];
+		if (host == '*') host = '';
+		if (!mac_valid(mac) || !ip_valid(ip)) continue;
+		if (!(mac in obs)) obs[mac] = { mac: mac, ip: ip, hostname: host, active: false };
+		else {
+			obs[mac].ip = ip;
+			if (host) obs[mac].hostname = host;
+		}
+	}
+
+	// ARP/neighbor table on the LAN device
+	let r = run_cmd('ip neigh show dev ' + lan_dev);
+	lines = split(r.stdout || '', '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let ln = trim(lines[i]);
+		if (!ln) continue;
+		let f = split(ln, /[ \t]+/);
+		if (length(f) < 4) continue;
+		let ip = f[0], mac = '', st = f[length(f) - 1];
+		for (let j = 1; j < length(f) - 1; j++) {
+			if (f[j] == 'lladdr') { mac = lc(f[j + 1]); break; }
+		}
+		if (!ip_valid(ip) || !mac_valid(mac)) continue;
+		let active = is_arp_active(st);
+		let o = obs[mac];
+		if (!o) {
+			o = { mac: mac, ip: ip, hostname: '', active: active };
+			obs[mac] = o;
+		} else {
+			if (active || !o.ip) o.ip = ip;
+			if (active) o.active = true;
+		}
+	}
+	return obs;
+}
+
+function collect_observations6(lan_dev) {
+	let map = {};
+	let r = run_cmd('ip -6 neigh show dev ' + lan_dev);
+	let lines = split(r.stdout || '', '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let ln = trim(lines[i]);
+		if (!ln) continue;
+		let f = split(ln, /[ \t]+/);
+		if (length(f) < 4) continue;
+		let addr = lc(f[0]), mac = '', st = f[length(f) - 1];
+		for (let j = 1; j < length(f) - 1; j++) {
+			if (f[j] == 'lladdr') { mac = lc(f[j + 1]); break; }
+		}
+		if (!ip6_valid(addr) || !mac_valid(mac)) continue;
+		let active = is_arp_active(st);
+		if (!(addr in map)) map[addr] = { mac: mac, active: active };
+		else if (active) map[addr].active = true;
+	}
+	return map;
+}
+
+// ---------------------------------------------------------------- nftables
+
+function nft_table_exists() {
+	return run_cmd('nft list table inet ' + TABLE + ' >/dev/null 2>&1').code == 0;
+}
+
+function nft_chain_exists(chain) {
+	return run_cmd('nft list chain inet ' + TABLE + ' ' + chain + ' >/dev/null 2>&1').code == 0;
+}
+
+function chain_spec(chain) {
+	if (cfg.accounting_mode == 'openclash') {
+		if (chain == 'upload')
+			return 'type filter hook prerouting priority -300; policy accept;';
+		return 'type filter hook postrouting priority 300; policy accept;';
+	}
+	return 'type filter hook forward priority -150; policy accept;';
+}
+
+function nft_create_table() {
+	run_sys('nft add table inet ' + TABLE);
+	run_sys("nft add chain inet " + TABLE + " upload '{ " + chain_spec('upload') + " }'");
+	run_sys("nft add chain inet " + TABLE + " download '{ " + chain_spec('download') + " }'");
+}
+
+function read_chain_counters(chain, dir) {
+	let res = {};
+	let r = run_cmd('nft list chain inet ' + TABLE + ' ' + chain);
+	if (r.code != 0) return res;
+	let want = (dir == 'up') ? 'saddr' : 'daddr';
+	let lines = split(r.stdout || '', '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let f = split(trim(lines[i]), /[ \t]+/);
+		if (length(f) < 4) continue;
+		let addr = '', bytes = 0, has_counter = false;
+		for (let j = 0; j < length(f); j++) {
+			if ((f[j] == 'ip' || f[j] == 'ip6') && j + 2 < length(f) && f[j + 1] == want) {
+				let a = f[j + 2];
+				if (addr_valid(a)) addr = a;
+			}
+			if (f[j] == 'counter') has_counter = true;
+			if (f[j] == 'bytes' && j + 1 < length(f)) bytes = int(f[j + 1]) || 0;
+		}
+		if (!addr || !has_counter) continue;
+		res[addr] = bytes;
+	}
+	return res;
+}
+
+function add_rule(chain, dir, ip) {
+	let fam = is_v6(ip) ? 'ip6' : 'ip';
+	let expr;
+	if (cfg.accounting_mode == 'openclash') {
+		if (dir == 'up') {
+			expr = 'iifname "' + g_lan + '" ' + fam + ' saddr ' + ip;
+			if (fam == 'ip') {
+				if (g_cidr4) expr += ' ip daddr != ' + g_cidr4;
+				expr += ' ip daddr != 224.0.0.0/4 ip daddr != 255.255.255.255';
+			} else {
+				expr += ' ip6 daddr != ff00::/8 ip6 daddr != fe80::/10';
+				for (let i = 0; i < length(g_prefixes6); i++) expr += ' ip6 daddr != ' + g_prefixes6[i];
+			}
+		} else {
+			expr = 'oifname "' + g_lan + '" ' + fam + ' daddr ' + ip;
+			if (fam == 'ip') {
+				if (g_cidr4) expr += ' ip saddr != ' + g_cidr4;
+			} else {
+				for (let i = 0; i < length(g_prefixes6); i++) expr += ' ip6 saddr != ' + g_prefixes6[i];
+			}
+		}
+	} else {
+		expr = fam + ' ' + ((dir == 'up') ? 'saddr ' : 'daddr ') + ip;
+	}
+	return run_sys('nft add rule inet ' + TABLE + ' ' + chain + ' ' + expr + ' counter');
+}
+
+function delete_rules(chain, dir, ip) {
+	let dirword = (dir == 'up') ? 'saddr' : 'daddr';
+	let r = run_cmd('nft -a list chain inet ' + TABLE + ' ' + chain);
+	if (r.code != 0) return;
+	let lines = split(r.stdout || '', '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let f = split(trim(lines[i]), /[ \t]+/);
+		if (length(f) < 4) continue;
+		let found = '', h = null;
+		for (let j = 0; j < length(f); j++) {
+			if ((f[j] == 'ip' || f[j] == 'ip6') && j + 2 < length(f) && f[j + 1] == dirword) {
+				let a = f[j + 2];
+				if (addr_valid(a)) found = a;
+			}
+			if (f[j] == '#') {
+				for (let k = j + 1; k < length(f); k++) {
+					if (match(f[k], /^[0-9]+$/)) { h = f[k]; break; }
+				}
+			}
+		}
+		if (found == ip && h != null && match(h, /^[0-9]+$/))
+			run_sys('nft delete rule inet ' + TABLE + ' ' + chain + ' handle ' + h);
+	}
+}
+
+// ---------------------------------------------------------------- status snapshot
+
+function nval(v) {
+	if (v == null) return 0;
+	if (type(v) == 'int' || type(v) == 'double') return (v > 0) ? v : 0;
+	return 0;
+}
+
+function round2(v) {
+	return int((v || 0) * 100) / 100.0;
+}
+
+function get_ignored_ips(c) {
+	let map = {};
+	let agents = c.agents || [];
+	for (let i = 0; i < length(agents); i++) {
+		let h = url_host(agents[i].url);
+		if (ip_valid(h)) map[h] = true;
+	}
+	return map;
+}
+
+function agent_timeout(a) {
+	let t = to_int(a.timeout, 3);
+	if (t < 1) t = 1;
+	if (t > 10) t = 10;
+	return t;
+}
+
+function http_agent_get(a) {
+	if (!a.token || !match(a.token, /^[A-Za-z0-9_-]+$/)) return { code: -1, stdout: '' };
+	let cmd = '/bin/uclient-fetch -q -T ' + agent_timeout(a) + " -O - --header='Authorization: Bearer " + a.token + "' '" + a.url + "'";
+	return run_cmd(cmd);
+}
+
+function http_agent_reset(a, target) {
+	if (!a.token || !match(a.token, /^[A-Za-z0-9_-]+$/)) return -1;
+	if (target != 'all' && !match(target, /^[A-Za-z0-9:_.-]+$/)) return -1;
+	let cmd = '/bin/uclient-fetch -q -T ' + agent_timeout(a) + " -O /dev/null --post-data='action=reset&target=" + target + "' --header='Authorization: Bearer " + a.token + "' '" + a.url + "'";
+	return run_cmd(cmd).code;
+}
+
+function clear_agent_cache(state, target) {
+	if (!state.agents) return;
+	for (let name, st in state.agents) {
+		let snap = st.snapshot;
+		if (!snap || type(snap.devices) != 'array') continue;
+		if (target == 'all') {
+			for (let i = 0; i < length(snap.devices); i++) {
+				let d = snap.devices[i];
+				d.rx_today = 0; d.tx_today = 0;
+				d.rx_month = 0; d.tx_month = 0;
+				d.rx_total = 0; d.tx_total = 0;
+				d.rx_rate = 0; d.tx_rate = 0;
+			}
+		} else {
+			let list = [];
+			for (let i = 0; i < length(snap.devices); i++) {
+				let d = snap.devices[i];
+				let key = d.key || d.mac || d.ip || '';
+				if (key != target) push(list, d);
+			}
+			snap.devices = list;
+		}
+	}
+}
+
+function queue_remote_reset(state, c, targets) {
+	if (c.role == 'agent' || !c.agents || !length(c.agents)) return;
+	if (!state.pending_resets) state.pending_resets = {};
+	for (let i = 0; i < length(targets); i++) {
+		let t = targets[i];
+		clear_agent_cache(state, t);
+		for (let j = 0; j < length(c.agents); j++) {
+			let name = c.agents[j].name;
+			if (!state.pending_resets[name]) state.pending_resets[name] = [];
+			let exists = false;
+			for (let k = 0; k < length(state.pending_resets[name]); k++)
+				if (state.pending_resets[name][k] == t) exists = true;
+			if (!exists) push(state.pending_resets[name], t);
+		}
+	}
+}
+
+function sync_agents(state, c, now) {
+	if (c.role == 'agent') return;
+	if (!state.agents) state.agents = {};
+	if (!state.pending_resets) state.pending_resets = {};
+	let agents = c.agents || [];
+	for (let i = 0; i < length(agents); i++) {
+		let a = agents[i];
+		let st = state.agents[a.name];
+		if (!st) st = {};
+		st.name = a.name;
+		st.host = url_host(a.url);
+		st.sync_interval = a.sync_interval;
+		state.agents[a.name] = st;
+
+		let last = st.last_try || 0;
+		if ((now - last) < a.sync_interval) continue;
+		st.last_try = now;
+
+		// Deliver queued reset commands first. If a reset was delivered in this
+		// cycle, skip fetching so we do not read the agent's pre-reset snapshot.
+		let sent_reset = false;
+		let pend = state.pending_resets[a.name] || [];
+		if (length(pend)) {
+			let remain = [];
+			for (let j = 0; j < length(pend); j++) {
+				let rc = http_agent_reset(a, pend[j]);
+				if (rc == 0) sent_reset = true;
+				else push(remain, pend[j]);
+			}
+			state.pending_resets[a.name] = remain;
+		}
+		if (sent_reset) continue;
+
+		let r = http_agent_get(a);
+		if (r.code != 0 || !r.stdout) {
+			st.error = '请求失败 (code=' + r.code + ')';
+			continue;
+		}
+		try {
+			let snap = json(r.stdout);
+			if (!snap || type(snap) != 'object' || type(snap.devices) != 'array') {
+				st.error = '返回数据格式错误';
+				continue;
+			}
+			st.snapshot = snap;
+			st.last_ok = now;
+			if (snap.collector && snap.collector.running == false)
+				st.error = 'Agent 采集服务未运行';
+			else
+				st.error = null;
+		} catch (e) {
+			st.error = 'JSON 解析失败';
+		}
+	}
+}
+
+function build_status(state, c, now) {
+	let today = date_str(now);
+	let month = substr(today, 0, 7);
+	let local_label = c.node_name || '本机';
+	let ignored_ips = get_ignored_ips(c);
+	let ignored_macs = state.ignored_macs || {};
+	let merged = {};
+
+	// Local devices first (preferred metadata source).
+	let local_keys = sort(keys(state.devices));
+	for (let i = 0; i < length(local_keys); i++) {
+		let key = local_keys[i];
+		let d = state.devices[key];
+		if (!d) continue;
+		if ((d.ip && (d.ip in ignored_ips)) || (d.mac && (d.mac in ignored_macs)) || (d.key in ignored_macs))
+			continue;
+		let u = state.usage[key] || {};
+		let tr = u[today] || [0, 0];
+		let mr = 0, mt = 0;
+		for (let day, r in u) {
+			if (r && substr(day, 0, 7) == month) { mr += nval(r[0]); mt += nval(r[1]); }
+		}
+		let tot = state.totals[key] || [0, 0];
+		let rate = state.rates[key] || { rx: 0, tx: 0 };
+		let rtoday = nval(tr[0]), ttoday = nval(tr[1]);
+		let rmonth = mr, tmonth = mt;
+		let rtotal = nval(tot[0]), ttotal = nval(tot[1]);
+		let item = {
+			key: d.key, mac: d.mac || '', ip: d.ip || '', hostname: d.hostname || '',
+			online: d.online ? true : false,
+			first_seen: d.first_seen || 0,
+			last_seen: d.last_seen || 0,
+			last_active: d.last_active || 0,
+			rx_today: rtoday, tx_today: ttoday,
+			rx_month: rmonth, tx_month: tmonth,
+			rx_total: rtotal, tx_total: ttotal,
+			rx_rate: nval(rate.rx), tx_rate: nval(rate.tx),
+			_local: true,
+			_local_traffic: (rtoday + ttoday + rmonth + tmonth + rtotal + ttotal) > 0,
+			_sources: {}
+		};
+		merged[key] = item;
+	}
+
+	// Nodes status: local + configured agents
+	let nodes = [];
+	push(nodes, {
+		name: local_label, host: '', role: c.role || 'master', local: true,
+		online: true, stale: false, last_ok: now, last_try: now,
+		error: null, sync_interval: c.interval, utc_offset: c.stats_utc_offset,
+		tz_mismatch: false
+	});
+
+	let agents = c.agents || [];
+	for (let ai = 0; ai < length(agents); ai++) {
+		let a = agents[ai];
+		let st = (state.agents && state.agents[a.name]) ? state.agents[a.name] : {};
+		let snap = st.snapshot || null;
+		let age = (st.last_ok ? (now - st.last_ok) : 999999);
+		let fetch_fresh = (st.last_ok > 0 && age <= (a.sync_interval * 3 + 5));
+		let collector_ok = !!(snap && snap.collector && snap.collector.running != false);
+		let node_online = (fetch_fresh && collector_ok) ? true : false;
+		let node_err = st.error || null;
+		if (!node_err && snap && !collector_ok) node_err = 'Agent 采集服务未运行';
+		let tz_mismatch = !!(snap && snap.utc_offset != null && snap.utc_offset != c.stats_utc_offset);
+		push(nodes, {
+			name: a.name, host: url_host(a.url), role: 'agent', local: false,
+			online: node_online, stale: (snap != null && !node_online),
+			last_ok: st.last_ok || 0, last_try: st.last_try || 0,
+			error: node_err, sync_interval: a.sync_interval,
+			utc_offset: snap ? snap.utc_offset : null,
+			tz_mismatch: tz_mismatch
+		});
+
+		if (!snap || type(snap.devices) != 'array') continue;
+		for (let di = 0; di < length(snap.devices); di++) {
+			let rd = snap.devices[di];
+			if (!rd || type(rd) != 'object') continue;
+			let key = rd.key || rd.mac || rd.ip || '';
+			if (!key) continue;
+			let v = {
+				rx_today: nval(rd.rx_today), tx_today: nval(rd.tx_today),
+				rx_month: nval(rd.rx_month), tx_month: nval(rd.tx_month),
+				rx_total: nval(rd.rx_total), tx_total: nval(rd.tx_total),
+				rx_rate: nval(rd.rx_rate), tx_rate: nval(rd.tx_rate)
+			};
+			let remote_traffic = (v.rx_today + v.tx_today + v.rx_month + v.tx_month + v.rx_total + v.tx_total) > 0;
+			let item = merged[key];
+			if (!item) {
+				if (!remote_traffic) continue;
+				item = {
+					key: key, mac: rd.mac || '', ip: rd.ip || '', hostname: rd.hostname || '',
+					online: false,
+					first_seen: nval(rd.first_seen), last_seen: nval(rd.last_seen), last_active: nval(rd.last_active),
+					rx_today: 0, tx_today: 0, rx_month: 0, tx_month: 0,
+					rx_total: 0, tx_total: 0, rx_rate: 0, tx_rate: 0,
+					_local: false, _local_traffic: false, _sources: {}
+				};
+				merged[key] = item;
+			}
+			item.rx_today += v.rx_today; item.tx_today += v.tx_today;
+			item.rx_month += v.rx_month; item.tx_month += v.tx_month;
+			item.rx_total += v.rx_total; item.tx_total += v.tx_total;
+			if (node_online) {
+				item.rx_rate += v.rx_rate; item.tx_rate += v.tx_rate;
+				if (rd.online) item.online = true;
+			}
+			if (!item.mac && rd.mac) item.mac = rd.mac;
+			if (!item.ip && rd.ip) item.ip = rd.ip;
+			if (!item.hostname && rd.hostname) item.hostname = rd.hostname;
+			let f1 = nval(rd.first_seen), l1 = nval(rd.last_seen), a1 = nval(rd.last_active);
+			if (f1 > 0 && (!item.first_seen || f1 < item.first_seen)) item.first_seen = f1;
+			if (l1 > item.last_seen) item.last_seen = l1;
+			if (a1 > item.last_active) item.last_active = a1;
+			if (remote_traffic) item._sources[a.name] = true;
+		}
+	}
+
+	// Finalize per-device sources and summary
+	let devices = [];
+	let summary = {
+		devices: 0, online: 0,
+		rx_today: 0, tx_today: 0,
+		rx_month: 0, tx_month: 0,
+		rx_total: 0, tx_total: 0,
+		rx_rate: 0, tx_rate: 0
+	};
+	let mkeys = sort(keys(merged));
+	for (let i = 0; i < length(mkeys); i++) {
+		let item = merged[mkeys[i]];
+		let sources = [];
+		let has_remote_src = false;
+		for (let s, val in item._sources) has_remote_src = true;
+		if (item._local && (!has_remote_src || item._local_traffic)) push(sources, local_label);
+		for (let ai = 0; ai < length(agents); ai++) {
+			let nm = agents[ai].name;
+			if (nm in item._sources) push(sources, nm);
+		}
+		if (!length(sources)) {
+			if (item._local) push(sources, local_label);
+			else for (let s, val in item._sources) { push(sources, s); break; }
+		}
+		let out = {
+			key: item.key, mac: item.mac || '', ip: item.ip || '', hostname: item.hostname || '',
+			online: item.online ? true : false,
+			first_seen: item.first_seen || 0,
+			last_seen: item.last_seen || 0,
+			last_active: item.last_active || 0,
+			rx_today: item.rx_today, tx_today: item.tx_today,
+			rx_month: item.rx_month, tx_month: item.tx_month,
+			rx_total: item.rx_total, tx_total: item.tx_total,
+			rx_rate: round2(item.rx_rate), tx_rate: round2(item.tx_rate),
+			sources: sources
+		};
+		push(devices, out);
+		summary.devices++;
+		if (out.online) summary.online++;
+		summary.rx_today += out.rx_today; summary.tx_today += out.tx_today;
+		summary.rx_month += out.rx_month; summary.tx_month += out.tx_month;
+		summary.rx_total += out.rx_total; summary.tx_total += out.tx_total;
+		summary.rx_rate += out.rx_rate; summary.tx_rate += out.tx_rate;
+	}
+	summary.rx_rate = round2(summary.rx_rate);
+	summary.tx_rate = round2(summary.tx_rate);
+
+	let online_agents = 0;
+	for (let i = 1; i < length(nodes); i++) if (nodes[i].online) online_agents++;
+
+	return {
+		time: now,
+		date: today,
+		node_name: c.node_name || '',
+		role: c.role || 'master',
+		utc_offset: c.stats_utc_offset,
+		has_agents: length(agents) > 0,
+		nodes: nodes,
+		lan_device: state.lan || get_lan_device(c),
+		collector: {
+			running: true,
+			last_run: now,
+			interval: c.interval,
+			flush_interval: c.flush_interval,
+			retention_days: c.retention_days,
+			accounting_mode: c.accounting_mode || 'forward',
+			node_name: c.node_name || '',
+			role: c.role || 'master',
+			utc_offset: c.stats_utc_offset,
+			agents_total: length(agents),
+			agents_online: online_agents
+		},
+		summary: summary,
+		devices: devices
+	};
+}
+
+// ---------------------------------------------------------------- collect cycle
+
+function process_reset_requests(state) {
+	let targets = [];
+	if (!fs.access(RUN + '/reset.request', 'r')) return targets;
+	try { fs.rename(RUN + '/reset.request', RUN + '/reset.processing'); } catch (e) { return targets; }
+	let txt = read_text(RUN + '/reset.processing');
+	try { fs.unlink(RUN + '/reset.processing'); } catch (e) {}
+	let lines = split(txt, '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let target = trim(lines[i]);
+		if (!target) continue;
+		if (target == 'all') {
+			for (let k in state.usage) state.usage[k] = {};
+			for (let k in state.totals) state.totals[k] = [0, 0];
+			state.rates = {};
+			push(targets, 'all');
+		} else if (match(target, /^[A-Za-z0-9:_.-]+$/)) {
+			state.usage[target] = {};
+			state.totals[target] = [0, 0];
+			state.rates[target] = { rx: 0, tx: 0 };
+			push(targets, target);
+		}
+	}
+	return targets;
+}
+
+function collect(state) {
+	cfg = load_config();
+	let now = now_s();
+	let today = date_str(now);
+	state.lan = get_lan_device(cfg);
+	let nets = get_lan_networks(state.lan);
+	g_lan = state.lan;
+	g_cidr4 = nets.cidr4;
+	g_prefixes6 = nets.prefixes6;
+	let marker = cfg.accounting_mode + '|' + g_lan + '|' + g_cidr4 + '|' + join(',', g_prefixes6);
+
+	let table_new = false;
+	let oldmark = trim(read_text(RUN + '/table.mode'));
+	if (nft_table_exists()) {
+		if (oldmark != marker) {
+			run_sys('nft delete table inet ' + TABLE);
+			table_new = true;
+		}
+	}
+	if (!nft_table_exists()) {
+		nft_create_table();
+		table_new = true;
+	}
+	if (table_new || oldmark != marker)
+		try { write_atomic(RUN + '/table.mode', marker + '\n'); } catch (e) {}
+
+	if (table_new) {
+		state.counters = {};
+		state.last_flush = 0;
+	}
+
+	let obs = collect_observations(state.lan, now);
+	let obs6 = collect_observations6(state.lan);
+
+	// Ignore configured agent hosts (e.g. .3) on a master node so their NATed
+	// relay traffic is not shown/counted as a separate device.
+	let ignored_ips = get_ignored_ips(cfg);
+	let ignored_macs = {};
+	for (let mac, o in obs) {
+		if (o.ip && (o.ip in ignored_ips)) ignored_macs[mac] = true;
+	}
+	for (let addr, o in obs6) {
+		if (addr in ignored_ips) ignored_macs[o.mac] = true;
+	}
+	for (let key, d in state.devices) {
+		if (d.ip && (d.ip in ignored_ips)) {
+			ignored_macs[key] = true;
+			if (d.mac) ignored_macs[d.mac] = true;
+		}
+	}
+	for (let mac, v in ignored_macs) {
+		if (mac in obs) delete obs[mac];
+		if (mac in obs6) delete obs6[mac];
+	}
+	state.ignored_ips = ignored_ips;
+	state.ignored_macs = ignored_macs;
+
+	let up_cur = read_chain_counters('upload', 'up');
+	let down_cur = read_chain_counters('download', 'down');
+
+	// Remove any stale rules belonging to ignored agent devices.
+	let cleanup_ips = {};
+	for (let ip, v in up_cur) cleanup_ips[ip] = true;
+	for (let ip, v in down_cur) cleanup_ips[ip] = true;
+	for (let ip, v in cleanup_ips) {
+		let b = state.counters[ip];
+		if ((ip in ignored_ips) || (b && b.mac && (b.mac in ignored_macs))) {
+			delete_rules('upload', 'up', ip);
+			delete_rules('download', 'down', ip);
+			delete up_cur[ip];
+			delete down_cur[ip];
+			delete state.counters[ip];
+		}
+	}
+
+	// current address (IPv4/IPv6) -> MAC mapping from observations
+	let obs_by_ip = {};
+	for (let mac, o in obs) {
+		if (o.ip && ip_valid(o.ip) && !(o.ip in obs_by_ip)) obs_by_ip[o.ip] = mac;
+	}
+	for (let addr, o in obs6) {
+		if (o.mac && !(addr in obs_by_ip)) obs_by_ip[addr] = o.mac;
+	}
+
+	// If an IP now belongs to another MAC, reset its nft counters to avoid
+	// charging the previous device's bytes to the new one.
+	for (let ip, mac in obs_by_ip) {
+		let b = state.counters[ip];
+		if (b && b.mac && b.mac != mac) {
+			delete_rules('upload', 'up', ip);
+			delete_rules('download', 'down', ip);
+			delete up_cur[ip];
+			delete down_cur[ip];
+			delete state.counters[ip];
+		}
+	}
+
+	// Desired rules: all currently observed clients plus known devices' last
+	// IPs. Keeping rules for known IPs means the first packets after a reboot
+	// are counted before ARP/DHCP populate again.
+	let desired = {};
+	for (let ip, mac in obs_by_ip) {
+		if (ip in ignored_ips) continue;
+		if (mac in ignored_macs) continue;
+		desired[ip] = mac;
+	}
+	for (let key, d in state.devices) {
+		if (ignored_macs[key] || (d.mac && (d.mac in ignored_macs))) continue;
+		if (d.ip && (d.ip in ignored_ips)) continue;
+		if (d.ip && ip_valid(d.ip) && !(d.ip in desired))
+			desired[d.ip] = key;
+	}
+
+	// Make sure every wanted IP has upload/download counter rules.
+	let new_ips = {};
+	for (let ip, mac in desired) {
+		let had_up = (ip in up_cur);
+		let had_down = (ip in down_cur);
+		if (!had_up) add_rule('upload', 'up', ip);
+		if (!had_down) add_rule('download', 'down', ip);
+		if (!had_up || !had_down) {
+			state.counters[ip] = {
+				mac: mac,
+				up: had_up ? (up_cur[ip] || 0) : 0,
+				down: had_down ? (down_cur[ip] || 0) : 0,
+				ts: now
+			};
+			new_ips[ip] = true;
+		}
+	}
+
+	// Update device metadata from current observations.
+	for (let mac, o in obs) {
+		if (!o.ip) continue;
+		let d = state.devices[mac];
+		if (!d) {
+			d = {
+				key: mac, mac: mac, ip: o.ip, hostname: o.hostname || '',
+				first_seen: now, last_seen: now, last_active: 0, online: false
+			};
+			state.devices[mac] = d;
+		}
+		if (o.ip) d.ip = o.ip;
+		if (o.hostname) d.hostname = o.hostname;
+		d.last_seen = now;
+		if (o.active) d.last_active = now;
+	}
+	for (let addr, o in obs6) {
+		let mac = o.mac;
+		if (!mac_valid(mac)) continue;
+		let d = state.devices[mac];
+		if (!d) {
+			d = {
+				key: mac, mac: mac, ip: '', hostname: '',
+				first_seen: now, last_seen: now, last_active: 0, online: false
+			};
+			state.devices[mac] = d;
+		}
+		d.last_seen = now;
+		if (o.active) d.last_active = now;
+	}
+
+	// Compute deltas for all existing counter baselines.
+	let delta_by_key = {};
+	let processed = {};
+	let all_ips = {};
+	for (let ip, v in state.counters) all_ips[ip] = true;
+	for (let ip, v in up_cur) all_ips[ip] = true;
+	for (let ip, v in down_cur) all_ips[ip] = true;
+
+	for (let ip, _v in all_ips) {
+		if (!addr_valid(ip)) continue;
+		if (new_ips[ip] || processed[ip]) continue;
+		if (ip in ignored_ips) continue;
+		let has_rule = (ip in up_cur) || (ip in down_cur);
+		if (!has_rule) { delete state.counters[ip]; continue; }
+		processed[ip] = true;
+
+		let mac = obs_by_ip[ip] || desired[ip] || '';
+		let b = state.counters[ip];
+		if (b && b.mac && (b.mac in ignored_macs)) continue;
+		if (mac && (mac in ignored_macs)) continue;
+		if (!b) {
+			let m2 = mac;
+			if (!m2) continue;
+			state.counters[ip] = {
+				mac: m2,
+				up: up_cur[ip] || 0,
+				down: down_cur[ip] || 0,
+				ts: now
+			};
+			continue;
+		}
+		if (!b.mac && mac) b.mac = mac;
+		if (b.mac && mac && b.mac != mac) continue;
+		let key = b.mac || mac;
+		if (!key) continue;
+
+		let cu = (up_cur[ip] != null) ? up_cur[ip] : 0;
+		let cd = (down_cur[ip] != null) ? down_cur[ip] : 0;
+		let d_up = (cu >= b.up) ? cu - b.up : 0;
+		let d_down = (cd >= b.down) ? cd - b.down : 0;
+		let elapsed = now - (b.ts || now);
+		if (elapsed <= 0) elapsed = cfg.interval;
+		b.up = cu;
+		b.down = cd;
+		b.ts = now;
+
+		let dk = delta_by_key[key];
+		if (!dk) dk = { key: key, ip: ip, rx: 0, tx: 0, rr: 0.0, rt: 0.0 };
+		delta_by_key[key] = dk;
+		dk.rx += d_down;
+		dk.tx += d_up;
+		dk.rr += d_down / (elapsed * 1.0);
+		dk.rt += d_up / (elapsed * 1.0);
+	}
+
+	// Apply deltas to daily buckets and totals.
+	for (let key, dk in delta_by_key) {
+		let d = state.devices[key];
+		if (!d) {
+			d = {
+				key: key, mac: key, ip: dk.ip || '', hostname: '',
+				first_seen: now, last_seen: now, last_active: 0, online: false
+			};
+			state.devices[key] = d;
+		}
+		if (dk.ip && !d.ip) d.ip = dk.ip;
+		if (!(key in state.usage)) state.usage[key] = {};
+		if (!(today in state.usage[key])) state.usage[key][today] = [0, 0];
+		state.usage[key][today][0] += dk.rx;
+		state.usage[key][today][1] += dk.tx;
+		if (!(key in state.totals)) state.totals[key] = [0, 0];
+		state.totals[key][0] += dk.rx;
+		state.totals[key][1] += dk.tx;
+		if (dk.rx + dk.tx > 0) {
+			d.last_active = now;
+			d.last_seen = now;
+		}
+		state.rates[key] = { rx: dk.rr, tx: dk.rt };
+	}
+	for (let key in state.rates) {
+		if (!(key in delta_by_key)) state.rates[key] = { rx: 0, tx: 0 };
+	}
+
+	// Online flags
+	for (let key, d in state.devices) {
+		d.online = (d.last_active > 0 && (now - d.last_active) <= ONLINE_GRACE);
+	}
+
+	// Reset requests from CLI/UI (local + remote agents)
+	let reset_targets = process_reset_requests(state);
+	if (length(reset_targets)) {
+		state.last_flush = 0;
+		queue_remote_reset(state, cfg, reset_targets);
+	}
+
+	// Pull agent snapshots on master nodes (also delivers pending resets)
+	sync_agents(state, cfg, now);
+
+	// Snapshot for queries/UI (tmpfs)
+	let status = build_status(state, cfg, now);
+	try { write_atomic(RUN + '/status.json', sprintf('%J\n', status)); } catch (e) {}
+
+	save_counters(state);
+
+	// Persist to flash-ish storage periodically
+	if (!state.last_flush || (now - state.last_flush) >= cfg.flush_interval) {
+		try { save_persistent(state); state.last_flush = now; } catch (e) {}
+	}
+}
+
+// ---------------------------------------------------------------- commands
+
+function handle_term() {
+	if (g_state) {
+		try { save_persistent(g_state); } catch (e) {}
+		try { save_counters(g_state); } catch (e) {}
+	}
+	exit(0);
+}
+
+function cmd_daemon() {
+	ensure_dirs();
+	cfg = load_config();
+	if (!cfg.enabled) {
+		printf('[op-traffic] disabled by config\n');
+		return 0;
+	}
+	let state = {
+		devices: load_devices(),
+		usage: load_usage(),
+		totals: load_totals(),
+		rates: {},
+		counters: {},
+		agents: {},
+		pending_resets: {},
+		ignored_ips: {},
+		ignored_macs: {},
+		lan: get_lan_device(cfg),
+		last_flush: 0
+	};
+	if (nft_table_exists())
+		state.counters = load_counters();
+	g_state = state;
+	try { signal(15, handle_term); signal(2, handle_term); } catch (e) {}
+
+	while (true) {
+		try {
+			collect(state);
+		} catch (e) {
+			printf('[op-traffic] collect error: %s\n', e);
+		}
+		// Sleep in 1s chunks so SIGTERM is handled promptly (<=1s) and the
+		// in-memory stats are flushed by handle_term().
+		let deadline = time() + cfg.interval;
+		while (time() < deadline)
+			system('sleep 1');
+	}
+	return 0;
+}
+
+function cmd_status() {
+	ensure_dirs();
+	cfg = load_config();
+	let txt = read_text(RUN + '/status.json');
+	if (txt) {
+		try {
+			let st = json(txt);
+			if (st && type(st) == 'object') {
+				let age = now_s() - (st.collector ? (st.collector.last_run || 0) : 0);
+				if (st.collector) st.collector.running = (age <= (cfg.interval * 3 + 5));
+				printf('%J\n', st);
+				return 0;
+			}
+		} catch (e) {}
+	}
+	let state = {
+		devices: load_devices(),
+		usage: load_usage(),
+		totals: load_totals(),
+		rates: {},
+		agents: {},
+		ignored_ips: {},
+		ignored_macs: {},
+		lan: get_lan_device(cfg)
+	};
+	let st = build_status(state, cfg, now_s());
+	st.collector.running = false;
+	printf('%J\n', st);
+	return 0;
+}
+
+function cmd_reset(args) {
+	ensure_dirs();
+	let target = (length(args) > 0) ? args[0] : 'all';
+	if (target != 'all' && !match(target, /^[A-Za-z0-9:_.-]+$/)) {
+		printf('invalid reset target\n');
+		return 1;
+	}
+	// If the daemon is alive, let it perform the reset so its in-memory state
+	// stays consistent and gets flushed immediately.
+	let alive = false;
+	let sttxt = read_text(RUN + '/status.json');
+	if (sttxt) {
+		try {
+			let st = json(sttxt);
+			let last = (st && st.collector) ? (st.collector.last_run || 0) : 0;
+			if (last && (now_s() - last) <= 30) alive = true;
+		} catch (e) {}
+	}
+	if (alive) {
+		let old = read_text(RUN + '/reset.request');
+		write_atomic(RUN + '/reset.request', old + target + '\n');
+	} else {
+		let state = {
+			devices: load_devices(),
+			usage: load_usage(),
+			totals: load_totals()
+		};
+		if (target == 'all') {
+			for (let k in state.usage) state.usage[k] = {};
+			for (let k in state.totals) state.totals[k] = [0, 0];
+		} else {
+			state.usage[target] = {};
+			state.totals[target] = [0, 0];
+		}
+		cfg = load_config();
+		save_persistent(state);
+		try { fs.unlink(RUN + '/status.json'); } catch (e) {}
+	}
+	printf('%J\n', { ok: true, target: target });
+	return 0;
+}
+
+let args = ARGV;
+let cmd = (length(args) > 0) ? args[0] : 'status';
+let rest = [];
+for (let i = 1; i < length(args); i++) push(rest, args[i]);
+
+if (cmd == 'daemon') exit(cmd_daemon());
+else if (cmd == 'status') exit(cmd_status());
+else if (cmd == 'reset') exit(cmd_reset(rest));
+else if (cmd == 'flush') {
+	// Only meaningful when daemon is stopped: rewrite canonical files as-is.
+	ensure_dirs(); cfg = load_config();
+	let state = { devices: load_devices(), usage: load_usage(), totals: load_totals() };
+	save_persistent(state);
+	printf('%J\n', { ok: true });
+	exit(0);
+} else {
+	printf('usage: op-traffic <daemon|status|reset [all|mac]|flush>\n');
+	exit(1);
+}

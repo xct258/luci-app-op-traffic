@@ -1,0 +1,13 @@
+{
+	"admin/status/op-traffic": {
+		"title": "设备流量监控",
+		"order": 55,
+		"action": {
+			"type": "view",
+			"path": "op-traffic/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-op-traffic" ]
+		}
+	}
+}

@@ -1,0 +1,75 @@
+#!/bin/sh
+# Read-only / reset agent endpoint for luci-app-op-traffic (Master-Agent mode).
+# Requires header: Authorization: Bearer <agent_token>
+# Restricted to agent_allow_ip list (typically the master router IP).
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+set -f
+
+fail() {
+	code="$1"
+	msg="$2"
+	printf 'Status: %s\r\n' "$code"
+	printf 'Content-Type: application/json; charset=utf-8\r\n'
+	printf 'Cache-Control: no-store\r\n'
+	printf 'Connection: close\r\n\r\n'
+	printf '{"ok":false,"error":"%s"}\n' "$msg"
+	exit 0
+}
+
+TOKEN="$(uci -q get op_traffic.main.agent_token)"
+ALLOW="$(uci -q get op_traffic.main.agent_allow_ip)"
+METHOD="${REQUEST_METHOD:-GET}"
+ORIGIN="${REMOTE_ADDR:-}"
+
+[ -n "$TOKEN" ] || fail "503 Service Unavailable" "agent token not configured"
+
+allowed=0
+for ip in $ALLOW; do
+	[ "$ORIGIN" = "$ip" ] && allowed=1
+done
+[ "$allowed" = "1" ] || fail "403 Forbidden" "forbidden"
+
+GOT="${HTTP_AUTHORIZATION:-}"
+[ "$GOT" = "Bearer $TOKEN" ] || fail "401 Unauthorized" "unauthorized"
+
+case "$METHOD" in
+GET)
+	printf 'Status: 200 OK\r\n'
+	printf 'Content-Type: application/json; charset=utf-8\r\n'
+	printf 'Cache-Control: no-store\r\n'
+	printf 'Connection: close\r\n\r\n'
+	exec /usr/bin/op-traffic status
+	;;
+POST)
+	body="$(dd bs=512 count=1 2>/dev/null)"
+	action=""
+	target=""
+	oldifs="$IFS"
+	IFS='&'
+	for kv in $body; do
+		k="${kv%%=*}"
+		v="${kv#*=}"
+		case "$k" in
+			action) action="$v" ;;
+			target) target="$v" ;;
+		esac
+	done
+	IFS="$oldifs"
+	target="$(printf '%s' "$target" | sed 's/%3[aA]/:/g; s/%2[dD]/-/g; s/%5[fF]/_/g; s/%2[eE]/./g')"
+	action="$(printf '%s' "$action" | sed 's/%3[aA]/:/g')"
+	[ "$action" = "reset" ] || fail "400 Bad Request" "invalid action"
+	case "$target" in
+		all) ;;
+		""|*[!A-Za-z0-9:._-]*) fail "400 Bad Request" "invalid target" ;;
+	esac
+	printf 'Status: 200 OK\r\n'
+	printf 'Content-Type: application/json; charset=utf-8\r\n'
+	printf 'Cache-Control: no-store\r\n'
+	printf 'Connection: close\r\n\r\n'
+	/usr/bin/op-traffic reset "$target"
+	;;
+*)
+	fail "405 Method Not Allowed" "method not allowed"
+	;;
+esac
+exit 0

@@ -1,0 +1,22 @@
+{
+	"luci-app-op-traffic": {
+		"description": "设备流量监控",
+		"read": {
+			"file": {
+				"/usr/bin/op-traffic status": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/bin/op-traffic reset": [ "exec" ],
+				"/usr/bin/op-traffic reset *": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "exec" ]
+			}
+		}
+	}
+}
